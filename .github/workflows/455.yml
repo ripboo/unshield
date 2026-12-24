@@ -25,23 +25,42 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-ndk@v2
-        with:
-          ndk-version: r27c
-
       - name: Install host tools
         run: |
+          set -e
           sudo apt-get update
           sudo apt-get install -y ninja-build cmake curl unzip
+
+      - name: Download Android NDK (direct)
+        run: |
+          set -e
+          NDK_ZIP="android-ndk-r27c-linux.zip"
+          curl -fsSL "https://dl.google.com/android/repository/${NDK_ZIP}" -o "$RUNNER_TEMP/ndk.zip"
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP/ndk"
+          NDK_DIR=$(find "$RUNNER_TEMP/ndk" -maxdepth 1 -type d -name "android-ndk-*" | head -n 1)
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Download Android SDK Command-Line Tools
+        run: |
+          set -e
+          SDK_ROOT="$RUNNER_TEMP/android-sdk"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+          curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o "$RUNNER_TEMP/cmdtools.zip"
+          unzip -q "$RUNNER_TEMP/cmdtools.zip" -d "$RUNNER_TEMP/cmdtools-tmp"
+          mv "$RUNNER_TEMP/cmdtools-tmp/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" \
+            "platforms;android-34" "build-tools;34.0.0"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Build static zlib for armeabi-v7a (API 24)
         run: |
           set -e
           ZLIB_VER=1.3.1
-          curl -fsSL "https://github.com/madler/zlib/releases/download/v${ZLIB_VER}/zlib-${ZLIB_VER}.tar.gz" -o zlib.tar.gz
-          tar -xf zlib.tar.gz
-          cd "zlib-${ZLIB_VER}"
+          curl -fsSL "https://github.com/madler/zlib/releases/download/v${ZLIB_VER}/zlib-${ZLIB_VER}.tar.gz" -o "$RUNNER_TEMP/zlib.tar.gz"
+          tar -xf "$RUNNER_TEMP/zlib.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/zlib-${ZLIB_VER}"
 
           TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
           export CC="$TOOLCHAIN/bin/armv7a-linux-androideabi24-clang"
@@ -55,7 +74,8 @@ jobs:
 
       - name: Build unshield CLI binary for armeabi-v7a (API 24)
         run: |
-          cmake -S unshield-src -B build-unshield -G Ninja \
+          set -e
+          cmake -S unshield-src -B "$RUNNER_TEMP/build-unshield" -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=armeabi-v7a \
             -DANDROID_PLATFORM=android-24 \
@@ -66,21 +86,49 @@ jobs:
             -DZLIB_ROOT="$RUNNER_TEMP/zlib-arm" \
             -DCMAKE_C_FLAGS="-O3"
 
-          cmake --build build-unshield
-          cmake --install build-unshield --strip --prefix "$RUNNER_TEMP/unshield-out"
+          cmake --build "$RUNNER_TEMP/build-unshield"
+          cmake --install "$RUNNER_TEMP/build-unshield" --strip --prefix "$RUNNER_TEMP/unshield-out"
 
       - name: Scaffold minimal Android APK project
         run: |
           set -e
-          mkdir -p apk-app/src/main/java/com/example/unshieldapk
-          mkdir -p apk-app/src/main/res/layout
-          mkdir -p apk-app/src/main/res/values
-          mkdir -p apk-app/src/main/assets/armeabi-v7a
+          APP_DIR="$RUNNER_TEMP/apk-proj"
+          mkdir -p "$APP_DIR/apk-app/src/main/java/com/example/unshieldapk"
+          mkdir -p "$APP_DIR/apk-app/src/main/res/layout"
+          mkdir -p "$APP_DIR/apk-app/src/main/res/values"
+          mkdir -p "$APP_DIR/apk-app/src/main/assets/armeabi-v7a"
 
-          cp "$RUNNER_TEMP/unshield-out/bin/unshield" apk-app/src/main/assets/armeabi-v7a/unshield
-          chmod +x apk-app/src/main/assets/armeabi-v7a/unshield
+          cp "$RUNNER_TEMP/unshield-out/bin/unshield" "$APP_DIR/apk-app/src/main/assets/armeabi-v7a/unshield"
+          chmod +x "$APP_DIR/apk-app/src/main/assets/armeabi-v7a/unshield"
 
-          cat > apk-app/build.gradle <<'EOF'
+          cat > "$APP_DIR/settings.gradle" <<'EOF'
+          rootProject.name = 'UnshieldApk'
+          include ':apk-app'
+          EOF
+
+          cat > "$APP_DIR/build.gradle" <<'EOF'
+          buildscript {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+              dependencies {
+                  classpath 'com.android.tools.build:gradle:8.5.2'
+              }
+          }
+          allprojects {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          EOF
+
+          cat > "$APP_DIR/local.properties" <<EOF
+          sdk.dir=$ANDROID_SDK_ROOT
+          EOF
+
+          cat > "$APP_DIR/apk-app/build.gradle" <<'EOF'
           plugins {
               id 'com.android.application'
           }
@@ -106,12 +154,7 @@ jobs:
           }
           EOF
 
-          cat > settings.gradle <<'EOF'
-          rootProject.name = 'UnshieldApk'
-          include ':apk-app'
-          EOF
-
-          cat > apk-app/src/main/AndroidManifest.xml <<'EOF'
+          cat > "$APP_DIR/apk-app/src/main/AndroidManifest.xml" <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
@@ -126,13 +169,13 @@ jobs:
           </manifest>
           EOF
 
-          cat > apk-app/src/main/res/values/strings.xml <<'EOF'
+          cat > "$APP_DIR/apk-app/src/main/res/values/strings.xml" <<'EOF'
           <resources>
               <string name="app_name">Unshield</string>
           </resources>
           EOF
 
-          cat > apk-app/src/main/res/layout/activity_main.xml <<'EOF'
+          cat > "$APP_DIR/apk-app/src/main/res/layout/activity_main.xml" <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
               android:layout_width="match_parent"
@@ -162,7 +205,7 @@ jobs:
           </ScrollView>
           EOF
 
-          cat > apk-app/src/main/java/com/example/unshieldapk/MainActivity.java <<'EOF'
+          cat > "$APP_DIR/apk-app/src/main/java/com/example/unshieldapk/MainActivity.java" <<'EOF'
           package com.example.unshieldapk;
 
           import android.app.Activity;
@@ -235,48 +278,17 @@ jobs:
           }
           EOF
 
-          # تنزيل Gradle Wrapper بسرعة أو استخدام gradle المثبّت
-          curl -fsSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o gradle.zip
-          unzip -q gradle.zip -d "$RUNNER_TEMP/gradle"
-          "$RUNNER_TEMP/gradle/gradle-8.7/bin/gradle" --version
-
-      - name: Setup Android SDK (platforms & build-tools)
-        run: |
-          set -e
-          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" \
-            "platforms;android-34" "build-tools;34.0.0"
-
-          cat > local.properties <<EOF
-          sdk.dir=$SDK_ROOT
-          EOF
-
-          # إضافة Android Gradle Plugin إلى build.gradle الجذري
-          cat > build.gradle <<'EOF'
-          buildscript {
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-              dependencies {
-                  classpath 'com.android.tools.build:gradle:8.5.2'
-              }
-          }
-          allprojects {
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          EOF
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.7-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP/gradle"
 
       - name: Assemble Release APK
         run: |
-          "$RUNNER_TEMP/gradle/gradle-8.7/bin/gradle" :apk-app:assembleRelease --no-daemon
+          set -e
+          "$RUNNER_TEMP/gradle/gradle-8.7/bin/gradle" -p "$RUNNER_TEMP/apk-proj" :apk-app:assembleRelease --no-daemon
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7
         with:
           name: unshield-nougat-armv7-apk
-          path: apk-app/build/outputs/apk/release/*.apk
+          path: ${{ runner.temp }}/apk-proj/apk-app/build/outputs/apk/release/*.apk
           if-no-files-found: error
